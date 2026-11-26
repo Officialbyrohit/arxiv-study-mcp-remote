@@ -71,9 +71,25 @@ describe("OAuth security utilities", () => {
   });
 
   it("verifies signed OAuth state and optional nonce binding", async () => {
-    const { stateToken, nonce, txId } = await createSignedOAuthState(TEST_SECRET);
-    expect(await verifySignedOAuthState(TEST_SECRET, stateToken)).toEqual({ txId, nonce });
-    expect(await verifySignedOAuthState(TEST_SECRET, stateToken, nonce)).toEqual({ txId, nonce });
+    const authReq = {
+      responseType: "code",
+      clientId: "client-123",
+      redirectUri: "https://playground.ai.cloudflare.com/cb",
+      scope: ["mcp:tools"],
+      state: "client-state",
+    } satisfies AuthRequest;
+
+    const { stateToken, nonce, txId } = await createSignedOAuthState(TEST_SECRET, authReq);
+    expect(await verifySignedOAuthState(TEST_SECRET, stateToken)).toEqual({
+      oauthReqInfo: authReq,
+      txId,
+      nonce,
+    });
+    expect(await verifySignedOAuthState(TEST_SECRET, stateToken, nonce)).toEqual({
+      oauthReqInfo: authReq,
+      txId,
+      nonce,
+    });
     expect(await verifySignedOAuthState(TEST_SECRET, stateToken, "wrong-nonce")).toBeNull();
   });
 

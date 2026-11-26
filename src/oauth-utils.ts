@@ -120,6 +120,7 @@ export function buildCookieHeader(
 }
 
 interface SignedStatePayload {
+  oauthReqInfo: AuthRequest;
   txId: string;
   nonce: string;
   exp: number;
@@ -135,11 +136,13 @@ export function isSameOriginSubmission(request: Request): boolean {
 }
 
 export async function createSignedOAuthState(
-  secret: string
+  secret: string,
+  oauthReqInfo: AuthRequest
 ): Promise<{ stateToken: string; nonce: string; txId: string }> {
   const nonce = crypto.randomUUID();
   const txId = crypto.randomUUID();
   const stateToken = await signToken(secret, {
+    oauthReqInfo,
     txId,
     nonce,
     exp: Date.now() + STATE_TTL_MS,
@@ -151,18 +154,22 @@ export async function verifySignedOAuthState(
   secret: string,
   stateToken: string,
   expectedNonce?: string
-): Promise<{ txId: string; nonce: string } | null> {
+): Promise<{ oauthReqInfo: AuthRequest; txId: string; nonce: string } | null> {
   const parsed = await verifyToken<SignedStatePayload>(secret, stateToken);
   if (!parsed || typeof parsed.exp !== "number" || Date.now() > parsed.exp) {
     return null;
   }
-  if (!parsed.txId || !parsed.nonce) {
+  if (!parsed.txId || !parsed.nonce || !parsed.oauthReqInfo?.clientId) {
     return null;
   }
   if (expectedNonce && parsed.nonce !== expectedNonce) {
     return null;
   }
-  return { txId: parsed.txId, nonce: parsed.nonce };
+  return {
+    oauthReqInfo: parsed.oauthReqInfo,
+    txId: parsed.txId,
+    nonce: parsed.nonce,
+  };
 }
 
 interface ApprovedClientsCookie {
