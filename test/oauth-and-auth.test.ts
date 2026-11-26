@@ -172,7 +172,27 @@ describe("GitHub OAuth handler endpoints", () => {
     expect(okRes.status).toBe(302);
     expect(okRes.headers.get("Location")).toContain("https://github.com/login/oauth/authorize");
 
-    // Replaying the same one-time CSRF token fails.
+    // Immediate accidental double-click within grace window redirects safely to the same GitHub URL.
+    const doubleClickForm = new FormData();
+    doubleClickForm.set("csrf_token", csrfMatch![1]);
+    doubleClickForm.set("oauth_state", stateMatch![1]);
+    const doubleClickRes = await githubHandler.fetch(
+      new Request("https://example.workers.dev/authorize", {
+        method: "POST",
+        headers: { Origin: "https://example.workers.dev" },
+        body: doubleClickForm,
+      }),
+      env
+    );
+    expect(doubleClickRes.status).toBe(302);
+    expect(doubleClickRes.headers.get("Location")).toBe(okRes.headers.get("Location"));
+
+    // Replay after the 10-second grace window must fail.
+    const csrfPayload = await verifyToken<{ csrf: string }>(TEST_SECRET, csrfMatch![1]);
+    await env.OAUTH_KV.put(
+      `used_csrf:${csrfPayload!.csrf}`,
+      JSON.stringify({ redirectTo: okRes.headers.get("Location"), createdAt: Date.now() - 20_000 })
+    );
     const replayForm = new FormData();
     replayForm.set("csrf_token", csrfMatch![1]);
     replayForm.set("oauth_state", stateMatch![1]);

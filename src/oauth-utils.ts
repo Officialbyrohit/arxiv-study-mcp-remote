@@ -224,10 +224,12 @@ export function renderApprovalDialog(params: {
   scopes: string[];
   csrfToken: string;
   encodedOAuthState: string;
+  scriptNonce?: string;
 }): string {
   const safeClientName = escapeHtml(params.clientName);
   const safeClientId = escapeHtml(params.clientId);
   const safeOrigin = escapeHtml(params.redirectOrigin);
+  const safeNonceAttr = params.scriptNonce ? ` nonce="${escapeHtml(params.scriptNonce)}"` : "";
   const safeScopes =
     params.scopes.length > 0
       ? params.scopes.map((scope) => `<li><code>${escapeHtml(scope)}</code></li>`).join("")
@@ -247,6 +249,7 @@ export function renderApprovalDialog(params: {
     code { background: #0f172a; padding: 0.15rem 0.4rem; border-radius: 4px; color: #7dd3fc; }
     .actions { display: flex; gap: 0.75rem; margin-top: 1.5rem; }
     button { flex: 1; padding: 0.7rem 1rem; border: 0; border-radius: 8px; font-weight: 600; cursor: pointer; font-size: 0.95rem; }
+    button:disabled { opacity: 0.65; cursor: wait; }
     .approve { background: #38bdf8; color: #0f172a; }
     .cancel { background: #334155; color: #e2e8f0; }
   </style>
@@ -259,15 +262,31 @@ export function renderApprovalDialog(params: {
     <p>Requested permissions:</p>
     <ul>${safeScopes}</ul>
     <p>You will sign in with GitHub on the next step so your reading list stays private to your account.</p>
-    <form method="POST" action="/authorize">
+    <form id="consent-form" method="POST" action="/authorize">
       <input type="hidden" name="csrf_token" value="${escapeHtml(params.csrfToken)}" />
       <input type="hidden" name="oauth_state" value="${escapeHtml(params.encodedOAuthState)}" />
       <div class="actions">
-        <button class="cancel" type="button" onclick="window.close()">Cancel</button>
-        <button class="approve" type="submit">Continue with GitHub</button>
+        <button id="cancel-btn" class="cancel" type="button">Cancel</button>
+        <button id="approve-btn" class="approve" type="submit">Continue with GitHub</button>
       </div>
     </form>
   </main>
+  <script${safeNonceAttr}>
+    (function () {
+      var form = document.getElementById("consent-form");
+      var approveBtn = document.getElementById("approve-btn");
+      var cancelBtn = document.getElementById("cancel-btn");
+      if (cancelBtn) {
+        cancelBtn.addEventListener("click", function () { window.close(); });
+      }
+      if (form && approveBtn) {
+        form.addEventListener("submit", function () {
+          approveBtn.disabled = true;
+          approveBtn.textContent = "Redirecting to GitHub...";
+        });
+      }
+    })();
+  </script>
 </body>
 </html>`;
 }

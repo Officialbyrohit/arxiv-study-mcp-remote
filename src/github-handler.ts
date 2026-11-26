@@ -34,6 +34,13 @@ interface ConsentStateEnvelope {
   exp: number;
 }
 
+interface UsedCsrfRecord {
+  redirectTo: string;
+  createdAt: number;
+}
+
+const DOUBLE_SUBMIT_GRACE_MS = 10_000;
+
 interface GitHubUser {
   id: number;
   login: string;
@@ -171,6 +178,7 @@ githubHandler.get("/authorize", async (c) => {
     const redirectOrigin = new URL(oauthReqInfo.redirectUri).origin;
 
     const csrfToken = crypto.randomUUID();
+    const scriptNonce = crypto.randomUUID().replace(/-/g, "");
     const signedCsrf = await signToken(c.env.COOKIE_ENCRYPTION_KEY, {
       csrf: csrfToken,
       exp: Date.now() + 10 * 60 * 1000,
@@ -188,6 +196,7 @@ githubHandler.get("/authorize", async (c) => {
       scopes: oauthReqInfo.scope,
       csrfToken: signedCsrf,
       encodedOAuthState,
+      scriptNonce,
     });
 
     return new Response(html, {
@@ -195,7 +204,7 @@ githubHandler.get("/authorize", async (c) => {
       headers: {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store, no-cache, must-revalidate",
-        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+        "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${scriptNonce}'; form-action 'self'`,
         "X-Frame-Options": "DENY",
         "X-Content-Type-Options": "nosniff",
         "Set-Cookie": buildCookieHeader(CSRF_STATE_COOKIE, signedCsrf, {
@@ -255,11 +264,6 @@ githubHandler.post("/authorize", async (c) => {
       return c.text("Missing CSRF origin or cookie verification.", 403);
     }
 
-    const usedKey = `used_csrf:${submittedCsrfPayload.csrf}`;
-    if (await c.env.OAUTH_KV.get(usedKey)) {
-      return c.text("CSRF token has already been used.", 403);
-    }
-
     const stateEnvelope = await verifyToken<ConsentStateEnvelope>(
       c.env.COOKIE_ENCRYPTION_KEY,
       encodedOAuthState
@@ -273,12 +277,32 @@ githubHandler.post("/authorize", async (c) => {
       return c.text("Invalid or expired authorization session.", 400);
     }
 
-    await c.env.OAUTH_KV.put(usedKey, "1", { expirationTtl: 600 });
+    const usedKey = `used_csrf:${submittedCsrfPayload.csrf}`;
+    const existingUsed = await c.env.OAUTH_KV.get<UsedCsrfRecord>(usedKey, "json");
+    if (existingUsed) {
+      if (Date.now() - existingUsed.createdAt <= DOUBLE_SUBMIT_GRACE_MS && existingUsed.redirectTo) {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: existingUsed.redirectTo,
+            "Cache-Control": "no-store",
+          },
+        });
+      }
+      return c.text("CSRF token has already been used.", 403);
+    }
 
     const secure = isHttpsRequest(c.req.raw);
     const { stateToken, nonce } = await createSignedOAuthState(
       c.env.COOKIE_ENCRYPTION_KEY,
       stateEnvelope.oauthReqInfo
+    );
+    const githubRedirectUrl = redirectToGitHubUrl(c.env, new URL(c.req.url), stateToken);
+
+    await c.env.OAUTH_KV.put(
+      usedKey,
+      JSON.stringify({ redirectTo: githubRedirectUrl, createdAt: Date.now() } satisfies UsedCsrfRecord),
+      { expirationTtl: 600 }
     );
 
     const approvalCookie = await buildApprovedClientCookie(
@@ -296,7 +320,7 @@ githubHandler.post("/authorize", async (c) => {
     });
 
     const headers = new Headers({
-      Location: redirectToGitHubUrl(c.env, new URL(c.req.url), stateToken),
+      Location: githubRedirectUrl,
       "Cache-Control": "no-store",
     });
     headers.append("Set-Cookie", approvalCookie);
