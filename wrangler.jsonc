@@ -1,0 +1,24 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "arxiv-study-mcp-remote",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-06-11",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true
+  },
+  "vars": {
+    "MCP_RESOURCE": "https://arxiv-study-mcp-remote.<your-subdomain>.workers.dev/mcp",
+    "ALLOWED_GITHUB_LOGINS": ""
+  },
+  "kv_namespaces": [
+    {
+      "binding": "OAUTH_KV",
+      "id": "35fa23c71e094afba6378d3d41a82b53"
+    },
+    {
+      "binding": "STUDY_KV",
+      "id": "89c400fc452f40b784b8af9462f21c6b"
+    }
+  ]
+}
