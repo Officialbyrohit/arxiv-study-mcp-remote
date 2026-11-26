@@ -8,7 +8,7 @@
     "enabled": true
   },
   "vars": {
-    "MCP_RESOURCE": "https://arxiv-study-mcp-remote.<your-subdomain>.workers.dev/mcp",
+    "MCP_RESOURCE": "https://arxiv-study-mcp-remote.rohit2004kumar1119.workers.dev/mcp",
     "ALLOWED_GITHUB_LOGINS": ""
   },
   "kv_namespaces": [

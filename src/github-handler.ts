@@ -6,6 +6,7 @@ import {
   createSignedOAuthState,
   isClientApproved,
   isHttpsRequest,
+  isSameOriginSubmission,
   parseCookies,
   renderApprovalDialog,
   signToken,
@@ -25,6 +26,15 @@ const OAUTH_NONCE_COOKIE = "mcp_oauth_nonce";
 interface CsrfPayload {
   csrf: string;
   exp: number;
+}
+
+interface ConsentKvRecord {
+  clientId: string;
+}
+
+interface OAuthTxKvRecord {
+  oauthReqInfo: AuthRequest;
+  nonce: string;
 }
 
 interface GitHubUser {
@@ -141,9 +151,13 @@ githubHandler.get("/authorize", async (c) => {
     const requestUrl = new URL(c.req.url);
 
     if (await isClientApproved(c.req.raw, c.env.COOKIE_ENCRYPTION_KEY, oauthReqInfo.clientId)) {
-      const { stateToken, nonce } = await createSignedOAuthState(
-        c.env.COOKIE_ENCRYPTION_KEY,
-        oauthReqInfo
+      const { stateToken, nonce, txId } = await createSignedOAuthState(
+        c.env.COOKIE_ENCRYPTION_KEY
+      );
+      await c.env.OAUTH_KV.put(
+        `oauth_tx:${txId}`,
+        JSON.stringify({ oauthReqInfo, nonce } satisfies OAuthTxKvRecord),
+        { expirationTtl: 600 }
       );
       const nonceCookie = buildCookieHeader(OAUTH_NONCE_COOKIE, nonce, {
         maxAgeSeconds: 600,
@@ -163,6 +177,11 @@ githubHandler.get("/authorize", async (c) => {
     const redirectOrigin = new URL(oauthReqInfo.redirectUri).origin;
 
     const csrfToken = crypto.randomUUID();
+    await c.env.OAUTH_KV.put(
+      `consent_csrf:${csrfToken}`,
+      JSON.stringify({ clientId: oauthReqInfo.clientId } satisfies ConsentKvRecord),
+      { expirationTtl: 600 }
+    );
     const signedCsrf = await signToken(c.env.COOKIE_ENCRYPTION_KEY, {
       csrf: csrfToken,
       exp: Date.now() + 10 * 60 * 1000,
@@ -202,18 +221,41 @@ githubHandler.get("/authorize", async (c) => {
 
 githubHandler.post("/authorize", async (c) => {
   try {
+    const originHeader = c.req.raw.headers.get("Origin");
+    const expectedOrigin = new URL(c.req.url).origin;
+    if (originHeader && originHeader !== expectedOrigin) {
+      return c.text("Cross-origin authorization request rejected.", 403);
+    }
+
     const form = await c.req.formData();
     const submittedCsrf = String(form.get("csrf_token") ?? "");
     const encodedOAuthState = String(form.get("oauth_state") ?? "");
-
-    const cookies = parseCookies(c.req.raw.headers.get("Cookie"));
-    const signedCsrfCookie = cookies[CSRF_STATE_COOKIE];
-    if (!signedCsrfCookie || !submittedCsrf) {
+    if (!submittedCsrf || !encodedOAuthState) {
       return c.text("Missing CSRF token.", 403);
     }
 
-    const csrfPayload = await verifyToken<CsrfPayload>(c.env.COOKIE_ENCRYPTION_KEY, signedCsrfCookie);
-    if (!csrfPayload || Date.now() > csrfPayload.exp || csrfPayload.csrf !== submittedCsrf) {
+    const cookies = parseCookies(c.req.raw.headers.get("Cookie"));
+    const signedCsrfCookie = cookies[CSRF_STATE_COOKIE];
+    let cookieMatches = false;
+    if (signedCsrfCookie) {
+      const csrfPayload = await verifyToken<CsrfPayload>(
+        c.env.COOKIE_ENCRYPTION_KEY,
+        signedCsrfCookie
+      );
+      if (!csrfPayload || Date.now() > csrfPayload.exp || csrfPayload.csrf !== submittedCsrf) {
+        return c.text("Invalid or expired CSRF cookie.", 403);
+      }
+      cookieMatches = true;
+    }
+
+    if (!cookieMatches && !isSameOriginSubmission(c.req.raw)) {
+      return c.text("Missing CSRF origin or cookie verification.", 403);
+    }
+
+    const kvKey = `consent_csrf:${submittedCsrf}`;
+    const consentRecord = await c.env.OAUTH_KV.get<ConsentKvRecord>(kvKey, "json");
+    await c.env.OAUTH_KV.delete(kvKey);
+    if (!consentRecord) {
       return c.text("Invalid or expired CSRF token.", 403);
     }
 
@@ -221,15 +263,25 @@ githubHandler.post("/authorize", async (c) => {
       c.env.COOKIE_ENCRYPTION_KEY,
       encodedOAuthState
     );
-    if (!stateEnvelope || Date.now() > stateEnvelope.exp || !stateEnvelope.oauthReqInfo?.clientId) {
+    if (
+      !stateEnvelope ||
+      Date.now() > stateEnvelope.exp ||
+      !stateEnvelope.oauthReqInfo?.clientId ||
+      stateEnvelope.oauthReqInfo.clientId !== consentRecord.clientId
+    ) {
       return c.text("Invalid or expired authorization session.", 400);
     }
 
     const secure = isHttpsRequest(c.req.raw);
-    const { stateToken, nonce } = await createSignedOAuthState(
-      c.env.COOKIE_ENCRYPTION_KEY,
-      stateEnvelope.oauthReqInfo
+    const { stateToken, nonce, txId } = await createSignedOAuthState(
+      c.env.COOKIE_ENCRYPTION_KEY
     );
+    await c.env.OAUTH_KV.put(
+      `oauth_tx:${txId}`,
+      JSON.stringify({ oauthReqInfo: stateEnvelope.oauthReqInfo, nonce } satisfies OAuthTxKvRecord),
+      { expirationTtl: 600 }
+    );
+
     const approvalCookie = await buildApprovedClientCookie(
       c.req.raw,
       c.env.COOKIE_ENCRYPTION_KEY,
@@ -267,14 +319,23 @@ githubHandler.get("/callback", async (c) => {
     }
 
     const cookies = parseCookies(c.req.raw.headers.get("Cookie"));
-    const oauthReqInfo = await verifySignedOAuthState(
+    const cookieNonce = cookies[OAUTH_NONCE_COOKIE];
+    const verifiedState = await verifySignedOAuthState(
       c.env.COOKIE_ENCRYPTION_KEY,
       state,
-      cookies[OAUTH_NONCE_COOKIE]
+      cookieNonce
     );
-    if (!oauthReqInfo) {
+    if (!verifiedState) {
       return c.text("Invalid or expired OAuth state.", 400);
     }
+
+    const txKey = `oauth_tx:${verifiedState.txId}`;
+    const txRecord = await c.env.OAUTH_KV.get<OAuthTxKvRecord>(txKey, "json");
+    await c.env.OAUTH_KV.delete(txKey);
+    if (!txRecord || txRecord.nonce !== verifiedState.nonce || !txRecord.oauthReqInfo?.clientId) {
+      return c.text("Invalid or expired OAuth state.", 400);
+    }
+    const oauthReqInfo = txRecord.oauthReqInfo;
 
     const callbackUrl = new URL("/callback", url.origin).toString();
     const githubAccessToken = await exchangeGitHubCode(c.env, code, callbackUrl);

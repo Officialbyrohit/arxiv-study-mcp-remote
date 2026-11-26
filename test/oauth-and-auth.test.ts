@@ -14,16 +14,39 @@ import type { Env } from "../src/types";
 
 const TEST_SECRET = "0123456789abcdef0123456789abcdef0123456789abcdef";
 
-function createTestEnv(): Env {
+function createMockKv(): KVNamespace {
+  const store = new Map<string, string>();
   return {
-    OAUTH_KV: {} as KVNamespace,
-    STUDY_KV: {} as KVNamespace,
+    async get(key: string, type?: string) {
+      const value = store.get(key) ?? null;
+      if (value === null) return null;
+      return type === "json" ? JSON.parse(value) : value;
+    },
+    async put(key: string, value: string) {
+      store.set(key, value);
+    },
+    async delete(key: string) {
+      store.delete(key);
+    },
+    async list() {
+      return { keys: [], list_complete: true, cacheStatus: null };
+    },
+  } as unknown as KVNamespace;
+}
+
+function createTestEnv(sampleAuthReq?: AuthRequest): Env {
+  return {
+    OAUTH_KV: createMockKv(),
+    STUDY_KV: createMockKv(),
     OAUTH_PROVIDER: {
       async parseAuthRequest() {
-        throw new Error("Unexpected parseAuthRequest call");
+        if (!sampleAuthReq) {
+          throw new Error("Unexpected parseAuthRequest call");
+        }
+        return sampleAuthReq;
       },
       async lookupClient() {
-        return null;
+        return { clientName: "Cloudflare AI Playground" };
       },
       async completeAuthorization() {
         throw new Error("Unexpected completeAuthorization call");
@@ -47,19 +70,11 @@ describe("OAuth security utilities", () => {
     expect(await verifyToken(TEST_SECRET, tampered)).toBeNull();
   });
 
-  it("verifies signed OAuth state against matching nonce cookie", async () => {
-    const authReq = {
-      responseType: "code",
-      clientId: "client-123",
-      redirectUri: "https://claude.ai/api/mcp/auth_callback",
-      scope: ["mcp:tools"],
-      state: "client-state",
-    } satisfies AuthRequest;
-
-    const { stateToken, nonce } = await createSignedOAuthState(TEST_SECRET, authReq);
-    expect(await verifySignedOAuthState(TEST_SECRET, stateToken, nonce)).toEqual(authReq);
+  it("verifies signed OAuth state and optional nonce binding", async () => {
+    const { stateToken, nonce, txId } = await createSignedOAuthState(TEST_SECRET);
+    expect(await verifySignedOAuthState(TEST_SECRET, stateToken)).toEqual({ txId, nonce });
+    expect(await verifySignedOAuthState(TEST_SECRET, stateToken, nonce)).toEqual({ txId, nonce });
     expect(await verifySignedOAuthState(TEST_SECRET, stateToken, "wrong-nonce")).toBeNull();
-    expect(await verifySignedOAuthState(TEST_SECRET, stateToken, undefined)).toBeNull();
   });
 
   it("escapes XSS payloads in consent UI", () => {
@@ -91,7 +106,72 @@ describe("GitHub OAuth handler endpoints", () => {
     expect(body).toEqual({ ok: true, service: "arxiv-study-mcp-remote" });
   });
 
-  it("rejects POST /authorize without valid CSRF cookie and rejects /callback without state", async () => {
+  it("supports same-origin consent POST without cookies and blocks replay or cross-origin", async () => {
+    const authReq = {
+      responseType: "code",
+      clientId: "client-123",
+      redirectUri: "https://playground.ai.cloudflare.com/cb",
+      scope: ["mcp:tools"],
+      state: "client-state",
+    } satisfies AuthRequest;
+    const env = createTestEnv(authReq);
+
+    const getRes = await githubHandler.fetch(
+      new Request("https://example.workers.dev/authorize?client_id=client-123"),
+      env
+    );
+    expect(getRes.status).toBe(200);
+    const html = await getRes.text();
+    const csrfMatch = html.match(/name="csrf_token" value="([^"]+)"/);
+    const stateMatch = html.match(/name="oauth_state" value="([^"]+)"/);
+    expect(csrfMatch).not.toBeNull();
+    expect(stateMatch).not.toBeNull();
+
+    // Cross-origin POST must always be rejected even with valid form values.
+    const evilForm = new FormData();
+    evilForm.set("csrf_token", csrfMatch![1]);
+    evilForm.set("oauth_state", stateMatch![1]);
+    const evilRes = await githubHandler.fetch(
+      new Request("https://example.workers.dev/authorize", {
+        method: "POST",
+        headers: { Origin: "https://evil.example" },
+        body: evilForm,
+      }),
+      env
+    );
+    expect(evilRes.status).toBe(403);
+
+    // Same-origin POST succeeds even when browser omits cookie in a popup.
+    const validForm = new FormData();
+    validForm.set("csrf_token", csrfMatch![1]);
+    validForm.set("oauth_state", stateMatch![1]);
+    const okRes = await githubHandler.fetch(
+      new Request("https://example.workers.dev/authorize", {
+        method: "POST",
+        headers: { Origin: "https://example.workers.dev" },
+        body: validForm,
+      }),
+      env
+    );
+    expect(okRes.status).toBe(302);
+    expect(okRes.headers.get("Location")).toContain("https://github.com/login/oauth/authorize");
+
+    // Replaying the same one-time CSRF token fails.
+    const replayForm = new FormData();
+    replayForm.set("csrf_token", csrfMatch![1]);
+    replayForm.set("oauth_state", stateMatch![1]);
+    const replayRes = await githubHandler.fetch(
+      new Request("https://example.workers.dev/authorize", {
+        method: "POST",
+        headers: { Origin: "https://example.workers.dev" },
+        body: replayForm,
+      }),
+      env
+    );
+    expect(replayRes.status).toBe(403);
+  });
+
+  it("rejects POST /authorize without CSRF verification and rejects /callback without state", async () => {
     const env = createTestEnv();
 
     const form = new FormData();

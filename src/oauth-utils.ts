@@ -120,40 +120,49 @@ export function buildCookieHeader(
 }
 
 interface SignedStatePayload {
-  oauthReqInfo: AuthRequest;
+  txId: string;
   nonce: string;
   exp: number;
 }
 
+export function isSameOriginSubmission(request: Request): boolean {
+  const expectedOrigin = new URL(request.url).origin;
+  const originHeader = request.headers.get("Origin");
+  if (originHeader) {
+    return originHeader === expectedOrigin;
+  }
+  return request.headers.get("Sec-Fetch-Site") === "same-origin";
+}
+
 export async function createSignedOAuthState(
-  secret: string,
-  oauthReqInfo: AuthRequest
-): Promise<{ stateToken: string; nonce: string }> {
+  secret: string
+): Promise<{ stateToken: string; nonce: string; txId: string }> {
   const nonce = crypto.randomUUID();
+  const txId = crypto.randomUUID();
   const stateToken = await signToken(secret, {
-    oauthReqInfo,
+    txId,
     nonce,
     exp: Date.now() + STATE_TTL_MS,
   } satisfies SignedStatePayload);
-  return { stateToken, nonce };
+  return { stateToken, nonce, txId };
 }
 
 export async function verifySignedOAuthState(
   secret: string,
   stateToken: string,
-  expectedNonce: string | undefined
-): Promise<AuthRequest | null> {
-  if (!expectedNonce) {
-    return null;
-  }
+  expectedNonce?: string
+): Promise<{ txId: string; nonce: string } | null> {
   const parsed = await verifyToken<SignedStatePayload>(secret, stateToken);
   if (!parsed || typeof parsed.exp !== "number" || Date.now() > parsed.exp) {
     return null;
   }
-  if (parsed.nonce !== expectedNonce || !parsed.oauthReqInfo?.clientId) {
+  if (!parsed.txId || !parsed.nonce) {
     return null;
   }
-  return parsed.oauthReqInfo;
+  if (expectedNonce && parsed.nonce !== expectedNonce) {
+    return null;
+  }
+  return { txId: parsed.txId, nonce: parsed.nonce };
 }
 
 interface ApprovedClientsCookie {
